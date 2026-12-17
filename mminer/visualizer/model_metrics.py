@@ -1,42 +1,53 @@
 """
-Script to generate model metrics or statistic comparisons.
+Model evaluation metrics, classification/regression plots, and enrichment utilities.
 """
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap
-import seaborn as sns
-from typing import Union, Optional
-import re
-import sys
+from __future__ import annotations
 
+import re
+from typing import TYPE_CHECKING, Any, Optional, Union
+
+from matplotlib.colors import ListedColormap
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
 from sklearn.base import BaseEstimator
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
+    PrecisionRecallDisplay,
+    RocCurveDisplay,
+    accuracy_score,
+    average_precision_score,
     classification_report,
     confusion_matrix,
-    ConfusionMatrixDisplay,
-    accuracy_score,
     matthews_corrcoef,
+    mean_absolute_error,
+    precision_recall_curve,
     precision_score,
+    r2_score,
     recall_score,
     roc_auc_score,
-    RocCurveDisplay,
     roc_curve,
-    PrecisionRecallDisplay,
-    average_precision_score,
-    precision_recall_curve,
-    r2_score,
     root_mean_squared_error,
-    mean_absolute_error
 )
-from sklearn.model_selection import learning_curve, LearningCurveDisplay
+from sklearn.model_selection import LearningCurveDisplay, learning_curve
 
-__all__ = ["ModelMetrics", "ModelStats", "ConfusionMatrix", "ConfusionMatrixDisplay", "ClassificationReport",
-           "plot_enrichment"]
+from mminer._backend import as_float32_array, is_keras_model
 
-"""
-Scripts for comparing classification models.
-"""
+if TYPE_CHECKING:
+    import keras
+
+__all__ = [
+    "ModelMetrics",
+    "ModelStats",
+    "ConfusionMatrix",
+    "ConfusionMatrixDisplay",
+    "ClassificationReport",
+    "plot_enrichment",
+]
+
+
+# Scripts for comparing classification models.
 
 
 class ModelStats:
@@ -67,9 +78,7 @@ class ModelStats:
         return flatten_df
 
 
-"""
-Scripts for comparing classification models.
-"""
+# Scripts for evaluating classification and regression models.
 
 
 class ModelMetrics:
@@ -92,49 +101,79 @@ class ModelMetrics:
             self.X_test = feat_col
             self.y_test = label_col
 
-    def classification_report(self, model, fit_model: bool = False, labels: list = None, support: bool = True,
-                              cmap: str = "Blues", cbar: bool = True, plot: bool = True, title: Optional[str] = None,
-                              savepath: str = None):
+    def classification_report(
+        self,
+        model: Any,
+        fit_model: bool = False,
+        labels: list[str] | None = None,
+        support: bool = True,
+        cmap: str = "Blues",
+        cbar: bool = True,
+        plot: bool = True,
+        title: str | None = None,
+        savepath: str | None = None,
+        cutoff: float = 0.5,
+    ) -> str | None:
         """
-        Classification report that shows the precision, recall, F1, and support scores for the model. Integrates
-        numerical scores as well as a color-coded heatmap.
+        Generate a classification report showing precision, recall, F1, and support scores.
 
-        :param model: str
-            Name of classification model. Must be from SKlearn
-        :param labels: list of str
-            A list of strings that correspond to the class labels of the classification model.
+        Supports scikit-learn, XGBoost, and Keras classification models natively (without
+        requiring ``scikeras``).
+
+        :param model: Any
+            Classification model (scikit-learn estimator, XGBoost classifier, or ``keras.Model``).
+        :param fit_model: bool
+            If ``True``, assumes ``model`` is already fitted. If ``False``, fits ``model`` on
+            ``self.X_train`` and ``self.y_train`` before predicting. Defaults to ``False``.
+        :param labels: list[str] | None
+            Class names corresponding to the target labels. Defaults to ``["Inactive", "Active"]``.
         :param support: bool
-            The number of actual occurrences of the class in the indicated dataset.
+            Whether to display per-class support counts in the plotted heatmap.
         :param cmap: str
-            Specify a colormap to define the heatmap.
+            Matplotlib/Seaborn colormap name for the heatmap.
         :param cbar: bool
-            Whether to set the colorbar
+            Whether to display the color bar.
         :param plot: bool
-            Function will output a plot of the YellowBrick classification report by default. If running multiple models,
-            it may be better to print the report in the terminal. This is done if plot is set to False.
-        :param savepath: str
-            Save path for the Classification report plot.
-        :return:
+            If ``True``, renders the heatmap via :func:`ClassificationReport`. If ``False``,
+            returns the text classification report string.
+        :param title: str | None
+            Optional title for the plotted heatmap.
+        :param savepath: str | None
+            Optional file path to save the plotted heatmap at 300 DPI.
+        :param cutoff: float
+            Probability cutoff applied to binary Keras sigmoid outputs to obtain discrete
+            integer predictions. Ignored for multi-class Keras models (uses ``argmax``) and
+            non-Keras models. Defaults to ``0.5``.
+        :return: str | None
+            Text classification report when ``plot=False``, otherwise ``None``.
         """
-
         if labels is None:
             labels = ["Inactive", "Active"]
 
         # fit model if needed
         if not fit_model:
-            model.fit(self.X_train, self.y_train)
+            if _is_keras_model(model):
+                model.fit(
+                    as_float32_array(self.X_train, allow_int=False),
+                    as_float32_array(self.y_train, allow_int=True),
+                )
+            else:
+                model.fit(self.X_train, self.y_train)
 
         # generate predictions and score
-        y_pred = model.predict(self.X_test)
+        if _is_keras_model(model):
+            y_pred = _predict_keras_classes(model, self.X_test, cutoff=cutoff)
+        else:
+            y_pred = model.predict(self.X_test)
 
         # plot
         if plot:
-            ax = ClassificationReport(self.y_test, y_pred, support=support, class_names=labels, cbar=cbar, cmap=cmap)
+            ClassificationReport(self.y_test, y_pred, support=support, class_names=labels, cbar=cbar, cmap=cmap)
 
             # extract model type to add to plot
             if title is None:
                 raw_name = model.__class__.__name__
-                clean_name = re.sub(r'([a-z])([A-Z])', r'\1 \2', raw_name)
+                clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", raw_name)
                 title = f"{clean_name} Classification Report"
 
             plt.title(title)
@@ -144,54 +183,77 @@ class ModelMetrics:
             if savepath:
                 plt.savefig(savepath, dpi=300)
             plt.show()
+            return None
 
-        elif not plot:
-            report = classification_report(self.y_test, y_pred, target_names=labels, digits=3)
-            return report
-        return None
+        report = classification_report(self.y_test, y_pred, target_names=labels, digits=3)
+        return report
 
-    def confusion_matrix(self, model, fit_model: bool = False, labels: Optional[Union[list, str]] = None,
-                         cmap: str = "Blues", plot: bool = True, title: Optional[str] = None, cbar: bool = True,
-                         savepath: str = None):
+    def confusion_matrix(
+        self,
+        model: Any,
+        fit_model: bool = False,
+        labels: list[str] | str | None = None,
+        cmap: str = "Blues",
+        plot: bool = True,
+        title: str | None = None,
+        cbar: bool = True,
+        savepath: str | None = None,
+        cutoff: float = 0.5,
+    ) -> np.ndarray | None:
         """
-        Confusion matrix for the model.
+        Compute and optionally plot the confusion matrix for a classification model.
 
-        :param model: str
-            A SKlearn class model.
+        Supports scikit-learn, XGBoost, and Keras classification models natively (without
+        requiring ``scikeras``).
+
+        :param model: Any
+            Classification model (scikit-learn estimator, XGBoost classifier, or ``keras.Model``).
         :param fit_model: bool
-             If model is already fit, then the confusion matrix will be generated from fit data. Otherwise, model will
-             be fit using the parmas given on ModelMetrics() instance.
-        :param labels: Optional[Union[list, str]
-            A list of strings that correspond to the class labels of the classification model.
+            If ``True``, assumes ``model`` is already fitted. If ``False``, fits ``model`` on
+            ``self.X_train`` and ``self.y_train`` before predicting. Defaults to ``False``.
+        :param labels: list[str] | str | None
+            Class names corresponding to the target labels. Defaults to ``["Inactive", "Active"]``.
         :param cmap: str
-            Specify a colormap to define the heatmap.
+            Matplotlib/Seaborn colormap name for the heatmap.
         :param plot: bool
-            Function will output a plot of the YellowBrick classification report by default. If running multiple models,
-            it may be better to print the report in the terminal. This is done if plot is set to False.
-        :param title: Optional[str]
-            Set the title for the confusion matrix plot.
+            If ``True``, renders the confusion matrix heatmap. If ``False``, returns the
+            confusion matrix NumPy array directly.
+        :param title: str | None
+            Optional title for the confusion matrix plot.
         :param cbar: bool
-            Plot a cbar with the matrix. This is only available when percent is set to 'all'.
-        :param savepath: str
-            Save path for the Classification report plot.
-        :return:
+            Whether to display the color bar.
+        :param savepath: str | None
+            Optional file path to save the plotted confusion matrix at 300 DPI.
+        :param cutoff: float
+            Probability cutoff applied to binary Keras sigmoid outputs to obtain discrete
+            integer predictions. Ignored for multi-class Keras models (uses ``argmax``) and
+            non-Keras models. Defaults to ``0.5``.
+        :return: numpy.ndarray | None
+            Confusion matrix array when ``plot=False``, otherwise ``None``.
         """
-
         if labels is None:
             labels = ["Inactive", "Active"]
 
         # fit model if needed
         if not fit_model:
-            model.fit(self.X_train, self.y_train)
+            if _is_keras_model(model):
+                model.fit(
+                    as_float32_array(self.X_train, allow_int=False),
+                    as_float32_array(self.y_train, allow_int=True),
+                )
+            else:
+                model.fit(self.X_train, self.y_train)
 
         # generate predictions and score
-        y_pred = model.predict(self.X_test)
+        if _is_keras_model(model):
+            y_pred = _predict_keras_classes(model, self.X_test, cutoff=cutoff)
+        else:
+            y_pred = model.predict(self.X_test)
 
         # plot
         if plot:
-            ax = ConfusionMatrix(self.y_test, y_pred, labels, cbar, cmap)
+            ConfusionMatrix(self.y_test, y_pred, labels, cbar, cmap)
 
-            # savepath
             plt.tight_layout()
 
             if savepath and title:
@@ -205,33 +267,44 @@ class ModelMetrics:
                 plt.title(title)
                 plt.tight_layout()
             plt.show()
-        return None
+            return None
+
+        return confusion_matrix(self.y_test, y_pred)
 
     def predict_metrics(self, model, X_test=None, y_test=None):
         """
-        Generate scoring metrics for an indicated sklearn model and predictions.
-        :param model:
-            Query sklearn model for predictions. Model must be already fitted.
-        :param X_test: Data containing features to predict. This is optional and if given, it will overwrite the
-        self.X_test.
-        :param y_test: Data containing labels to predict. This is optional and if given, it will overwrite the
-        self.y_test.
-        :return: pd.DataFrame
-        """
+        Generate scoring metrics for an indicated model and predictions.
 
+        :param model: Any
+            Fitted scikit-learn, XGBoost, or Keras classification model.
+        :param X_test: Any
+            Data containing features to predict. Defaults to ``self.X_test`` when ``None``.
+        :param y_test: Any
+            Data containing labels to evaluate. Defaults to ``self.y_test`` when ``None``.
+        :return: pd.DataFrame
+            Single-row DataFrame with ``Model``, ``Accuracy``, ``Recall``, ``Precision``,
+            ``MCC``, and ``ROC`` columns.
+        """
         if X_test is None:
             X_test = self.X_test
         if y_test is None:
             y_test = self.y_test
 
-        model_predict = model.predict(X_test)
+        if _is_keras_model(model):
+            raw_probs = _predict_keras_raw(model, X_test)
+            y_predict_probability = (
+                raw_probs[:, 1] if raw_probs.ndim == 2 and raw_probs.shape[1] > 1 else raw_probs.ravel()
+            )
+            model_predict = _predict_keras_classes(model, X_test)
+        else:
+            model_predict = model.predict(X_test)
+            # roc_auc_score requires true binary labels and a positive-class score, not predicted class
+            y_predict_probability = _score_column(model, X_test)
+
         accuracy = accuracy_score(y_test, model_predict)
         recall = recall_score(y_test, model_predict)
         precision = precision_score(y_test, model_predict)
         mcc = matthews_corrcoef(y_test, model_predict)
-
-        # roc_auc_score requires true binary labels and a positive-class score, not predicted class
-        y_predict_probability = _score_column(model, X_test)
         roc = roc_auc_score(y_test, y_predict_probability)
 
         # place results in array and generate DataFrame
@@ -350,9 +423,11 @@ class ModelMetrics:
                 ax.get_lines()[-1].set_label(f"{base_label} (AUC = {auc_score:.3f})")
             else:
                 # keras model
-                y_score = mod.predict(X_test)
-                if y_score.shape[1] > 1:
+                y_score = _predict_keras_raw(mod, X_test)
+                if y_score.ndim == 2 and y_score.shape[1] > 1:
                     y_score = y_score[:, 1]
+                else:
+                    y_score = y_score.ravel()
 
                 fpr, tpr, _ = roc_curve(y_test, y_score)
                 auc_score = roc_auc_score(y_test, y_score)
@@ -436,9 +511,11 @@ class ModelMetrics:
                 ax.get_lines()[-1].set_label(f"{base_label} (AUPRC = {auprc_score:.3f})")
             else:
                 # keras model
-                y_score = mod.predict(X_test)
-                if y_score.shape[1] > 1:
+                y_score = _predict_keras_raw(mod, X_test)
+                if y_score.ndim == 2 and y_score.shape[1] > 1:
                     y_score = y_score[:, 1]
+                else:
+                    y_score = y_score.ravel()
 
                 precision, recall, _ = precision_recall_curve(y_test, y_score)
                 auprc_score = average_precision_score(y_test, y_score)
@@ -457,78 +534,137 @@ class ModelMetrics:
         if savepath: plt.savefig(savepath, dpi=300)
         plt.show()
 
-    def prediction_confidence(self, model: Union[list, BaseEstimator, "keras.Model"] = None,
-                              test_val: pd.DataFrame = None, test_val_labels: pd.DataFrame = None, title: str = None,
-                              color: tuple = ("skyblue", "salmon"), labels: tuple[str] = None, kde: bool = False,
-                              legend_loc: str = None, figsize: tuple[float, float] = (10, 5), savepath: str = None):
-        global predict_inactive, predict_active
+    def prediction_confidence(
+        self,
+        model: list[Any] | BaseEstimator | keras.Model | None = None,
+        test_val: pd.DataFrame | np.ndarray | None = None,
+        test_val_labels: pd.DataFrame | pd.Series | np.ndarray | None = None,
+        title: str | None = None,
+        color: tuple[str, str] = ("skyblue", "salmon"),
+        labels: tuple[str, str] | None = None,
+        kde: bool = False,
+        legend_loc: str | None = None,
+        figsize: tuple[float, float] = (10, 5),
+        savepath: str | None = None,
+    ) -> Any:
+        """
+        Plot predicted probability distributions split by true inactive and active classes.
+
+        :param model: list[Any] | BaseEstimator | keras.Model | None
+            Fitted classification model (scikit-learn estimator or ``keras.Model``).
+        :param test_val: pd.DataFrame | np.ndarray | None
+            Test features. Defaults to ``self.X_test`` when ``None``.
+        :param test_val_labels: pd.DataFrame | pd.Series | np.ndarray | None
+            True binary labels. Defaults to ``self.y_test`` when ``None``.
+        :param title: str | None
+            Plot title. Defaults to ``"Prediction Confidence"``.
+        :param color: tuple[str, str]
+            Histogram colors for inactive and active classes.
+        :param labels: tuple[str, str] | None
+            Legend labels for inactive and active classes. Defaults to ``("Inactive", "Active")``.
+        :param kde: bool
+            Whether to overlay a kernel density estimate curve.
+        :param legend_loc: str | None
+            Optional legend location passed to Matplotlib.
+        :param figsize: tuple[float, float]
+            Figure dimensions ``(width, height)`` in inches.
+        :param savepath: str | None
+            Optional file path to save the figure at 300 DPI.
+        :return: matplotlib.figure.Figure
+            The generated Matplotlib figure.
+        :raises ValueError: If ``model`` does not expose a supported prediction method.
+        """
         if test_val is None:
             test_val = self.X_test
-        if test_val_labels is None:
-            label_val = self.y_test
+        label_val = self.y_test if test_val_labels is None else test_val_labels
+        if labels is None:
+            labels = ("Inactive", "Active")
 
         # prep dataset
-        input_labels = label_val.squeeze()
+        input_labels = np.ravel(label_val)
 
-        # Separate the features based on the labels
+        # separate the features based on the labels
         feat_inactive = test_val[input_labels == 0]
         feat_active = test_val[input_labels == 1]
 
         if isinstance(model, BaseEstimator) or _is_keras_model(model):
-            # check model prediction type
-            if hasattr(model, 'predict_proba') or hasattr(model, 'decision_function'):
-                # get positive-class score
+            if hasattr(model, "predict_proba") or hasattr(model, "decision_function"):
                 predict_inactive = _score_column(model, feat_inactive)
                 predict_active = _score_column(model, feat_active)
-            elif hasattr(model, 'predict'):
-                predict_inactive = model.predict(feat_inactive)
-                predict_active = model.predict(feat_active)
+            elif hasattr(model, "predict"):
+                if _is_keras_model(model):
+                    raw_inactive = _predict_keras_raw(model, feat_inactive)
+                    raw_active = _predict_keras_raw(model, feat_active)
+                    predict_inactive = (
+                        raw_inactive[:, 1]
+                        if raw_inactive.ndim == 2 and raw_inactive.shape[1] > 1
+                        else raw_inactive.ravel()
+                    )
+                    predict_active = (
+                        raw_active[:, 1]
+                        if raw_active.ndim == 2 and raw_active.shape[1] > 1
+                        else raw_active.ravel()
+                    )
+                else:
+                    predict_inactive = np.asarray(model.predict(feat_inactive)).ravel()
+                    predict_active = np.asarray(model.predict(feat_active)).ravel()
             else:
-                # Raise an error if neither method is available
                 raise ValueError("Cannot predict with model!")
+        else:
+            raise ValueError("Cannot predict with model!")
 
         # plot results
-        sns.histplot(predict_inactive, bins=50, kde=kde, color=color[0], label=labels[0], alpha=0.7)
-        sns.histplot(predict_active, bins=50, kde=kde, color=color[1], label=labels[1], alpha=0.7)
+        figure, ax = plt.subplots(figsize=figsize)
+        sns.histplot(predict_inactive, bins=50, kde=kde, color=color[0], label=labels[0], alpha=0.7, ax=ax)
+        sns.histplot(predict_active, bins=50, kde=kde, color=color[1], label=labels[1], alpha=0.7, ax=ax)
 
         if title is None:
             title = "Prediction Confidence"
 
-        # Add titles, labels, and legend
-        plt.title(title)
-        plt.xlabel("Predicted Probability")
-        plt.ylabel("Frequency")
-        plt.legend()  # todo fix figure legend
-        plt.show()
-        plt.tight_layout()
-        figure = plt.gcf()  # get figure
+        ax.set_title(title)
+        ax.set_xlabel("Predicted Probability")
+        ax.set_ylabel("Frequency")
+        if legend_loc is not None:
+            ax.legend(loc=legend_loc)
+        else:
+            ax.legend()
+        figure.tight_layout()
 
-        # save figure
         if savepath:
-            plt.savefig(savepath, dpi=300)
+            figure.savefig(savepath, dpi=300)
 
-        plt.close(figure)  # close figure
+        plt.show()
+        plt.close(figure)
         return figure
 
-    def regression_report(self, model, fit_model: bool = False):
+    def regression_report(self, model: Any, fit_model: bool = False) -> pd.DataFrame:
         """
-        Regression report that shows the R2, RMSE and MAE scores for the model on the test set.
+        Generate a regression report showing R2, RMSE, and MAE scores on the test set.
 
-        :param model:
-            A SKlearn or XGBoost regression model.
+        :param model: Any
+            Regression model (scikit-learn estimator, XGBoost regressor, or ``keras.Model``).
         :param fit_model: bool
-             If model is already fit, then the report will be generated from fit data. Otherwise, model will
-             be fit using the parmas given on ModelMetrics() instance.
+            If ``True``, assumes ``model`` is already fitted. If ``False``, fits ``model`` on
+            ``self.X_train`` and ``self.y_train`` before predicting.
         :return: pd.DataFrame
+            Single-row DataFrame with ``Model``, ``R2``, ``RMSE``, and ``MAE`` columns.
         """
-
         # fit model if needed
         if not fit_model:
-            model.fit(self.X_train, self.y_train)
+            if _is_keras_model(model):
+                model.fit(
+                    as_float32_array(self.X_train, allow_int=False),
+                    as_float32_array(self.y_train, allow_int=False),
+                )
+            else:
+                model.fit(self.X_train, self.y_train)
 
         # generate predictions and score
         y_true = np.ravel(self.y_test)
-        y_pred = np.ravel(model.predict(self.X_test))
+        if _is_keras_model(model):
+            y_pred = _predict_keras_raw(model, self.X_test).ravel()
+        else:
+            y_pred = np.ravel(model.predict(self.X_test))
         r2 = r2_score(y_true, y_pred)
         rmse = root_mean_squared_error(y_true, y_pred)
         mae = mean_absolute_error(y_true, y_pred)
@@ -575,7 +711,10 @@ class ModelMetrics:
 
         # generate predictions and score
         y_true = np.ravel(y_test)
-        y_pred = np.ravel(model.predict(X_test))
+        if _is_keras_model(model):
+            y_pred = _predict_keras_raw(model, X_test).ravel()
+        else:
+            y_pred = np.ravel(model.predict(X_test))
         r2 = r2_score(y_true, y_pred)
         rmse = root_mean_squared_error(y_true, y_pred)
         mae = mean_absolute_error(y_true, y_pred)
@@ -653,7 +792,10 @@ class ModelMetrics:
         for name, X, y, current_color in datasets:
             # generate predictions and residuals
             y_true = np.ravel(y)
-            y_pred = np.ravel(model.predict(X))
+            if _is_keras_model(model):
+                y_pred = _predict_keras_raw(model, X).ravel()
+            else:
+                y_pred = np.ravel(model.predict(X))
             residuals = y_true - y_pred
             r2 = r2_score(y_true, y_pred)
 
@@ -710,12 +852,9 @@ def plot_enrichment(data: pd.DataFrame = None, rank_col: Union[str, list] = None
         A set of kwargs associated with plt.plot()
     :return:
     """
-    # check color input
-    global rank_list
     # convert rank_col input into a list if needed
     if isinstance(rank_col, str):
         rank_col = [rank_col]
-        # print(rank_list) # check
 
     # set color palette
     if isinstance(color, str):
@@ -744,7 +883,6 @@ def plot_enrichment(data: pd.DataFrame = None, rank_col: Union[str, list] = None
     if title is None:
         title = "Enrichment Curves"
 
-    """figure plot in a loop"""
     # plot curve
     plt.figure(figsize=figsize)
 
@@ -804,8 +942,6 @@ def enrichment_factor(data: pd.DataFrame = None, rank_col: Union[str, list] = No
         Set to give print statements from calculations.
     :return:):
     """
-    # check color input
-    global rank_list, dataset
     # convert rank_col input into a list if needed
     if isinstance(rank_col, str):
         rank_col = [rank_col]
@@ -842,22 +978,37 @@ def enrichment_factor(data: pd.DataFrame = None, rank_col: Union[str, list] = No
     return dict(zip(rank_col, enrichment))
 
 
-def ConfusionMatrix(y_true: np.ndarray = None, y_pred: np.ndarray = None, class_names: list = None,
-                    cbar: bool = True, cmap: str = "Blues"):
-    """Support function to plot matrix with number and percentages"""
+def ConfusionMatrix(
+    y_true: np.ndarray | None = None,
+    y_pred: np.ndarray | None = None,
+    class_names: list[str] | None = None,
+    cbar: bool = True,
+    cmap: str = "Blues",
+) -> Any:
+    """Support function to plot a confusion matrix with counts and percentages."""
     cm = confusion_matrix(y_true, y_pred)
 
     if class_names is None:
-        class_names = ['Inactive', 'Active']
-    group_names = ["True Negative", "False Positive", "False Negative", "True Positive"]
-    group_counts = ["{0:0.0f}".format(value) for value in cm.flatten()]
-    group_percentages = ["{0:.2%}".format(value) for value in cm.flatten() / np.sum(cm)]
+        class_names = ["Inactive", "Active"] if cm.shape == (2, 2) else [str(i) for i in range(cm.shape[0])]
 
-    labels = [f"{v1}\n{v2}\n{v3}" for v1, v2, v3 in zip(group_names, group_counts, group_percentages)]
-    labels = np.asarray(labels).reshape(2, 2)
+    total = np.sum(cm)
+    group_counts = [f"{value:0.0f}" for value in cm.flatten()]
+    group_percentages = [
+        f"{(value / total):.2%}" if total > 0 else "0.00%" for value in cm.flatten()
+    ]
+
+    if cm.shape == (2, 2):
+        group_names = ["True Negative", "False Positive", "False Negative", "True Positive"]
+        annot_labels = np.asarray(
+            [f"{v1}\n{v2}\n{v3}" for v1, v2, v3 in zip(group_names, group_counts, group_percentages)]
+        ).reshape(2, 2)
+    else:
+        annot_labels = np.asarray(
+            [f"{v1}\n{v2}" for v1, v2 in zip(group_counts, group_percentages)]
+        ).reshape(cm.shape)
 
     # plot matrix
-    ax = sns.heatmap(cm, annot=labels, fmt="", cmap=cmap, cbar=cbar)
+    ax = sns.heatmap(cm, annot=annot_labels, fmt="", cmap=cmap, cbar=cbar)
 
     # set tick alignment
     ax.set_xticklabels(class_names, rotation=45)
@@ -914,19 +1065,25 @@ def ClassificationReport(y_true: np.ndarray, y_pred: np.ndarray, class_names: li
 
     return ax
 
-def _is_keras_model(model) -> bool:
-    """
-    Support function, check if object is Kears model without importing keras.
-
-    Keras lives behind the 'ml' extra, so it must not be imported just to run a
-    type check on a scikit-learn model.
-    """
-    keras = sys.modules.get("keras")
-    return keras is not None and isinstance(model, keras.Model)
+def _is_keras_model(model: Any) -> bool:
+    """Support function to check whether ``model`` is a Keras ``Model`` without importing ``keras``."""
+    return is_keras_model(model)
 
 
-"""Support functions"""
-def _score_column(model, X):
+def _predict_keras_raw(model: Any, X: Any) -> np.ndarray:
+    """Support function to run Keras ``predict()`` on 32-bit inputs and return a NumPy array."""
+    return np.asarray(model.predict(as_float32_array(X, allow_int=False)))
+
+
+def _predict_keras_classes(model: Any, X: Any, cutoff: float = 0.5) -> np.ndarray:
+    """Support function to convert Keras probability outputs into discrete integer class labels."""
+    preds = _predict_keras_raw(model, X)
+    if preds.ndim == 2 and preds.shape[1] > 1:
+        return np.argmax(preds, axis=1).astype(int)
+    return (preds.ravel() >= cutoff).astype(int)
+
+
+def _score_column(model: Any, X: Any) -> np.ndarray:
     """
     Support function to get a per-sample score for the positive class, used by ROC/PR plots and AUC. Uses predict_proba
     when available; a plain SVC has no predict_proba, so it falls back to decision_function, which gives an identical

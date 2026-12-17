@@ -1,5 +1,5 @@
 """
-Initialize classes for hyperparams
+Initialize classes for hyperparameter optimization.
 """
 from mminer._optional import lazy_exports
 
@@ -10,6 +10,7 @@ _exports = {
     "EarlyStopping": "optimization",
     "Sklearn_opt": "sklearn_opt",
     "Keras_opt": "keras_opt",
+    "KerasPruningCallback": "keras_opt",
 }
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     "EarlyStopping",
     "Sklearn_opt",
     "Keras_opt",
+    "KerasPruningCallback",
 ]
 
 __getattr__, __dir__ = lazy_exports(__name__, _exports)

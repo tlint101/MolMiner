@@ -1,30 +1,63 @@
 """
-Scripts to extract information from a pd.DataFrame. Data should be split previously using the utils.split() module.
-Following scripts will present CV splitting and CV scoring based on the pd.DataFrame input
+Cross-validation splitting and scoring utilities for tabular molecular DataFrames.
 """
-import os
+from __future__ import annotations
 
-os.environ.setdefault("KERAS_BACKEND", "torch")
-
-import xgboost  # load xgboost first to avoid torch crash
-import keras
+import gc
 import re
-import pandas as pd
+import sys
+from typing import TYPE_CHECKING, Any, Optional, Union
+
 import numpy as np
-import splito
-from typing import Optional, Union
+import pandas as pd
 from sklearn.base import BaseEstimator
+from sklearn.metrics import (
+    auc,
+    f1_score,
+    matthews_corrcoef,
+    mean_absolute_error,
+    precision_recall_curve,
+    r2_score,
+    recall_score,
+    roc_auc_score,
+    root_mean_squared_error,
+)
 from sklearn.model_selection import RepeatedKFold
-from sklearn.metrics import auc, precision_recall_curve, f1_score, recall_score, matthews_corrcoef, roc_auc_score
-from sklearn.metrics import r2_score, root_mean_squared_error, mean_absolute_error
-from mminer.models.skmodels import Models, Lazy
+import splito
+
+from mminer._backend import as_float32_array, import_keras, is_keras_model
+from mminer.models.skmodels import Lazy, Models
 from mminer.models.utils import Splitting_utils
+
+if TYPE_CHECKING:
+    import keras
 
 __all__ = ["Splitter", "CrossVal"]
 
-"""
-Split Dataset using different splitting criteria for CV scoring.
-"""
+
+def _flush_backend_cache() -> None:
+    """Run garbage collection and flush active backend GPU caches without clearing the Keras session."""
+    gc.collect()
+
+    mx_mod = sys.modules.get("mlx.core")
+    if mx_mod is None:
+        mlx_pkg = sys.modules.get("mlx")
+        mx_mod = getattr(mlx_pkg, "core", None) if mlx_pkg is not None else None
+    if mx_mod is not None and hasattr(mx_mod, "clear_cache"):
+        mx_mod.clear_cache()
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+        mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        if mps_backend is not None and mps_backend.is_available():
+            mps_mod = getattr(torch_mod, "mps", None)
+            if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+                mps_mod.empty_cache()
+
+
+# Split Dataset using different splitting criteria for CV scoring.
 
 
 class Splitter:
@@ -115,10 +148,10 @@ class Splitter:
             acceptable in string or list inptus.
         :return:
         """
-        global cols_df, split_label_df
         if data is None:
             data = self.data
 
+        cols_df: pd.DataFrame | None = None
         # Get features. input is a str, convert to a list
         if isinstance(cols, str):
             cols_df = data.loc[:, data.columns.str.startswith(cols)]
@@ -161,7 +194,6 @@ class Splitter:
             Column containing the train/test split labels.
         :return X_train, X_test, y_train, y_test
         """
-        global feat_cols, X_train, X_test
         if data is None:
             data = self.data
 
@@ -169,6 +201,8 @@ class Splitter:
         train = data[data[split_col] == "train"]
         test = data[data[split_col] == "test"]
 
+        X_train: pd.DataFrame | None = None
+        X_test: pd.DataFrame | None = None
         # Get features. input is a str, convert to a list
         if isinstance(feat_col, str):
             X_train = train.loc[:, data.columns.str.startswith(feat_col)]
@@ -215,10 +249,10 @@ class Splitter:
             Column containing the activity labels.
         :return y_feats, y_labels
         """
-        global y_feats
         if data is None:
             data = self.data
 
+        y_feats: pd.DataFrame | None = None
         # Get features. input is a str, convert to a list
         if isinstance(feat_col, str):
             y_feats = data.loc[:, data.columns.str.startswith(feat_col)]
@@ -270,7 +304,6 @@ class Splitter:
             Random seed to be used.
         :return: pd.DataFrame
         """
-        global splits, split_col_name
         if data is None:
             data = self.data
 
@@ -290,8 +323,7 @@ class Splitter:
         assert train_idx.shape[0] > test_idx.shape[0]
 
         # Append standard numbering to CV labels
-        if split_col is None:
-            split_col_name = split.lower()
+        split_col_name = split.lower() if split_col is None else split_col
         data.loc[train_idx, f"{split_col_name}_split"] = "train"
         data.loc[test_idx, f"{split_col_name}_split"] = "test"
 
@@ -314,7 +346,6 @@ class Splitter:
             Random seed to be used for each split. If set to None, will default to [42, 1701, 451, 88, 421].
         :return: pd.DataFrame
         """
-        global splits, split_col_name
         if data is None:
             data = self.data
 
@@ -408,9 +439,7 @@ class Splitter:
         return validation_set
 
 
-"""
-Obtain splits for Cross-Validation.
-"""
+# Obtain splits for Cross-Validation.
 
 
 class CrossVal(Splitter):
@@ -535,39 +564,52 @@ class CrossVal(Splitter):
 
         return self._X_features, self._y_labels
 
-    def get_cv_scores(self, features: pd.DataFrame, labels: pd.DataFrame, model: Union[str, BaseEstimator, keras.Model],
-                      cv: int = 5, hyperparams: Optional[dict] = None, prob_cutoff: float = 0.5,
-                      epochs: Optional[int] = None, batch_size: Optional[int] = None, callbacks: Optional = None):
+    def get_cv_scores(
+        self,
+        features: pd.DataFrame,
+        labels: pd.DataFrame,
+        model: str | BaseEstimator | keras.Model,
+        cv: int = 5,
+        hyperparams: dict[str, Any] | None = None,
+        prob_cutoff: float = 0.5,
+        epochs: int | None = None,
+        batch_size: int | None = None,
+        callbacks: Any = None,
+    ) -> dict[str, Any]:
         """
-        Obtain Cross Validation Scores for a given model. This is a custom script created to fit the .csv due to
-        MolMiner's molecular splits. Models will output the model, an array of CV scores and the CV mean. The scoring
-        metrics depend on the task set in CrossVal(): classification or regression. Keras models also output the loss
-        for each fold.
-        :param features: pd.DataFrame
-            Features for models extracted from a pd.DataFrame.
-        :param labels: pd.DataFrame
-            Labels for models extracted from a pd.DataFrame.
-        :param model: str
-            Name of model to use.
-        :param cv: int
-            Number of cross-validation groups.
-        :param hyperparams: Optional[dict]
-            If a string is given for the model, the hyperparameters from the ..dataset/hyperparams folder will be
-            pulled. Otherwise, model params will be set if a dictionary of params is given.
-            the hyperparathyroidism in the appropriate file.
-        :param prob_cutoff: float
-            Set the probability cutoff for keras classification models. Defaults to > 0.5 to be labeled 1.
-        :param epochs: Optional[int]
-            Set the number of epochs to fit the model.
-        :param batch_size: Optional[int]
-            Set the batch size to fit the model.
-        :param callbacks:
-            Insert callbacks for keras model. Defaults to -> EarlyStopping(monitor='val_loss', patience=30, verbose=1)
-        :return:
-        """
+        Obtain cross-validation scores for a scikit-learn, XGBoost, or Keras model.
 
-        global model_name
+        Models are evaluated using MolMiner's molecular ``CV*`` split columns. The returned
+        metrics depend on ``self.task`` (``"classification"`` or ``"regression"``), with Keras
+        models also reporting per-fold and mean loss.
+
+        :param features: pd.DataFrame
+            Features extracted from a DataFrame (including ``CV*`` split columns).
+        :param labels: pd.DataFrame
+            Labels extracted from a DataFrame (including ``CV*`` split columns).
+        :param model: str | BaseEstimator | keras.Model
+            Model name, fitted/unfitted scikit-learn estimator, or compiled ``keras.Model``.
+        :param cv: int
+            Number of cross-validation folds. Defaults to ``5``.
+        :param hyperparams: dict[str, Any] | None
+            Optional hyperparameter dictionary when ``model`` is specified as a string.
+        :param prob_cutoff: float
+            Probability threshold for binary Keras classification models. Defaults to ``0.5``.
+        :param epochs: int | None
+            Number of training epochs per fold for Keras models.
+        :param batch_size: int | None
+            Batch size for Keras training.
+        :param callbacks: Any
+            Callback or list of callbacks for Keras training. When ``None``, a fresh
+            ``EarlyStopping(monitor="val_loss", patience=30, verbose=1)`` is instantiated for
+            each fold.
+        :return: dict[str, Any]
+            Dictionary containing per-fold scores and cross-validation averages.
+        :raises TypeError: If ``model`` is not a supported string, ``BaseEstimator``, or
+            ``keras.Model``.
+        """
         skmodel = Models(task=self.task)
+        model_name: str
 
         # get general or optimized model
         if isinstance(model, str) and isinstance(hyperparams, dict):
@@ -576,36 +618,53 @@ class CrossVal(Splitter):
         elif isinstance(model, str):
             model = skmodel.get_sk_model(model)
             model_name = model.__class__.__name__
-
-        # if already a compiled/built model
         elif isinstance(model, BaseEstimator):
             model_name = model.__class__.__name__
-        elif isinstance(model, keras.Model):
+        elif is_keras_model(model):
             model_name = "Keras"
-            # print(model_name)  # for debugging
+        else:
+            raise TypeError(
+                f"Unsupported model type {type(model).__name__!r}. "
+                "Expected a model name string, sklearn BaseEstimator, or keras.Model."
+            )
 
         # get sklearn/xgb scores. Scoring is shared with Lazy() so both tasks use the same metrics
         if isinstance(model, BaseEstimator):
             lazy = Lazy(features, labels, cv=cv, task=self.task)
-            results = lazy._get_cv_scores(X_features=features, y_labels=labels, model=model, cv=cv, raise_errors=True)
+            results = lazy._get_cv_scores(
+                X_features=features,
+                y_labels=labels,
+                model=model,
+                cv=cv,
+                raise_errors=True,
+            )
             return results
 
-        # To get columns containing all CV* header
-        drop_cols = labels.loc[:, labels.columns.str.startswith('CV')].columns
+        # drop all CV* split columns before passing arrays to Keras
+        drop_cols = labels.loc[:, labels.columns.str.startswith("CV")].columns
         y_label = labels.drop(columns=drop_cols)
         features = features.drop(columns=drop_cols)
 
         # get CV indexes
         cv_index = self.get_cv_split(y_label=labels, cv=cv)
-
-        # convert y_label to numpy array for ML model
-        labels = y_label.squeeze()
+        squeezed_labels = y_label.squeeze()
 
         # get keras scores
-        if isinstance(model, keras.Model):
-            results = self._keras_cv_score(cv_index, features, labels, model, model_name, callbacks, epochs, batch_size,
-                                           prob_cutoff, task=self.task)
-            return results
+        if is_keras_model(model):
+            return self._keras_cv_score(
+                cv_index,
+                features,
+                squeezed_labels,
+                model,
+                model_name,
+                callbacks,
+                epochs,
+                batch_size,
+                prob_cutoff,
+                task=self.task,
+            )
+
+        raise TypeError(f"Unsupported model type {type(model).__name__!r}.")
 
     @staticmethod
     def get_cv_split(y_label: pd.DataFrame, cv: int = 5):
@@ -641,107 +700,139 @@ class CrossVal(Splitter):
         return pr_auc_score
 
     @staticmethod
-    def _keras_cv_score(cv_index, features, labels, model, model_name, callbacks, epochs, batch_size, prob_cutoff,
-                        task="classification"):
-        """support function to calculate Keras CV scores"""
-        # set a callback to stop training after 5 epochs to prevent overfitting.
-        if callbacks is None:
-            from keras._tf_keras.keras.callbacks import EarlyStopping
-            callbacks = EarlyStopping(monitor='val_loss', patience=30, verbose=1)
+    def _keras_cv_score(
+        cv_index: list[tuple[np.ndarray, np.ndarray]],
+        features: pd.DataFrame,
+        labels: pd.Series | pd.DataFrame,
+        model: Any,
+        model_name: str,
+        callbacks: Any,
+        epochs: int | None,
+        batch_size: int | None,
+        prob_cutoff: float,
+        task: str = "classification",
+    ) -> dict[str, Any]:
+        """Support function to calculate Keras cross-validation scores across folds."""
+        keras_mod = import_keras()
 
-        # the model weights will need to be "reset" during each fold
-        # store initial weights and optimizer config
-        initial_weights = model.get_weights()
+        if getattr(model, "optimizer", None) is None:
+            raise RuntimeError("Keras model must be compiled with an optimizer before running cross-validation.")
+
+        # store deep copies of initial weights and optimizer config to reset each fold cleanly
+        initial_weights = [np.array(weight, copy=True) for weight in model.get_weights()]
         optimizer_config = model.optimizer.get_config()
         optimizer_class = model.optimizer.__class__
 
+        loss_fn = "mse" if task == "regression" else "binary_crossentropy"
+        allow_int_labels = task != "regression"
+
+        r2_list: list[float] = []
+        rmse_list: list[float] = []
+        mae_list: list[float] = []
+        loss_list: list[float] = []
+        acc_list: list[float] = []
+        precision_list: list[float] = []
+        f1_list: list[float] = []
+        recall_list: list[float] = []
+        mcc_list: list[float] = []
+        roc_auc_score_list: list[float] = []
+
+        for fold_no, (train_index, test_index) in enumerate(cv_index, start=1):
+            try:
+                x_train = as_float32_array(features.iloc[train_index], allow_int=False)
+                x_test = as_float32_array(features.iloc[test_index], allow_int=False)
+                y_train = as_float32_array(labels.iloc[train_index], allow_int=allow_int_labels)
+                y_test = as_float32_array(labels.iloc[test_index], allow_int=allow_int_labels)
+
+                # reset weights, optimizer, and stateful metrics per fold
+                model.set_weights(initial_weights)
+                if task == "regression":
+                    fold_metrics: list[Any] = ["mae"]
+                else:
+                    fold_metrics = ["accuracy", keras_mod.metrics.Precision(name="precision")]
+                model.compile(
+                    optimizer=optimizer_class.from_config(optimizer_config),
+                    loss=loss_fn,
+                    metrics=fold_metrics,
+                )
+
+                # instantiate a fresh EarlyStopping callback per fold when callbacks is None
+                if callbacks is None:
+                    fold_callbacks = [
+                        keras_mod.callbacks.EarlyStopping(monitor="val_loss", patience=30, verbose=1)
+                    ]
+                elif isinstance(callbacks, (list, tuple)):
+                    fold_callbacks = list(callbacks)
+                else:
+                    fold_callbacks = [callbacks]
+
+                print(f"Training fold {fold_no}...")
+                model.fit(
+                    x_train,
+                    y_train,
+                    epochs=epochs,
+                    batch_size=batch_size,
+                    validation_data=(x_test, y_test),
+                    callbacks=fold_callbacks,
+                    verbose=1,
+                )
+
+                # evaluate the fold and materialize plain NumPy/Python values
+                predict_prob = np.asarray(model.predict(x_test))
+                eval_values = model.evaluate(x_test, y_test, verbose=True)
+
+                if task == "regression":
+                    predict = predict_prob.ravel()
+                    y_true_reg = np.asarray(y_test).ravel()
+                    fold_loss = (
+                        float(eval_values[0])
+                        if isinstance(eval_values, (list, tuple))
+                        else float(eval_values)
+                    )
+                    loss_list.append(fold_loss)
+                    r2_list.append(float(r2_score(y_true_reg, predict)))
+                    rmse_list.append(float(root_mean_squared_error(y_true_reg, predict)))
+                    mae_list.append(float(mean_absolute_error(y_true_reg, predict)))
+                else:
+                    predict = (predict_prob.ravel() > prob_cutoff).astype(int)
+                    y_true_cls = np.asarray(y_test).ravel().astype(int)
+                    loss, accuracy, precision = (float(val) for val in eval_values)
+
+                    loss_list.append(loss)
+                    acc_list.append(accuracy)
+                    precision_list.append(precision)
+                    f1_list.append(float(f1_score(y_true_cls, predict)))
+                    recall_list.append(float(recall_score(y_true_cls, predict)))
+                    mcc_list.append(float(matthews_corrcoef(y_true_cls, predict)))
+                    roc_auc_score_list.append(float(roc_auc_score(y_true_cls, predict)))
+            finally:
+                # flush GC and GPU caches between folds without clearing the caller's live model session
+                _flush_backend_cache()
+
         if task == "regression":
-            loss_fn = "mse"
-            metrics = ["mae"]
-        else:
-            loss_fn = "binary_crossentropy"
-            metrics = ["accuracy", keras.metrics.Precision(name="precision")]
+            return {
+                "Model": model_name,
+                "Loss": loss_list,
+                "R2": r2_list,
+                "RMSE": rmse_list,
+                "MAE": mae_list,
+                "Loss_avg": float(np.mean(loss_list)),
+                "R2_avg": float(np.mean(r2_list)),
+                "RMSE_avg": float(np.mean(rmse_list)),
+                "MAE_avg": float(np.mean(mae_list)),
+            }
 
-        # List to hold cv_score
-        r2_list = []
-        rmse_list = []
-        mae_list = []
-        loss_list = []
-        acc_list = []
-        precision_list = []
-        f1_list = []
-        recall_list = []
-        mcc_list = []
-        roc_auc_score_list = []
-
-        scoring_metrics = []
-        cv_models = []
-
-        fold_no = 1
-
-        for x in cv_index:
-            train_index = x[0]
-            test_index = x[1]
-
-            x_train, x_test = features.iloc[train_index], features.iloc[test_index]
-            y_train, y_test = labels.iloc[train_index].values, labels.iloc[test_index].values
-
-            # reset weights and optimizer
-            model.set_weights(initial_weights)
-            model.compile(optimizer=optimizer_class.from_config(optimizer_config),
-                          loss=loss_fn, metrics=metrics)
-
-            # Fit the model
-            print(f'Training fold {fold_no}...')
-            history = model.fit(x_train, y_train, epochs=epochs, batch_size=batch_size,
-                                validation_data=(x_test, y_test), callbacks=[callbacks], verbose=1)
-
-            cv_models.append(history)
-
-            # Evaluate the model
-            predict_prob = model.predict(x_test)
-
-            # regression scores use the predicted values directly
-            if task == "regression":
-                predict = predict_prob.ravel()
-                loss_list.append(model.evaluate(x_test, y_test, verbose=True)[0])
-                r2_list.append(r2_score(y_test, predict))
-                rmse_list.append(root_mean_squared_error(y_test, predict))
-                mae_list.append(mean_absolute_error(y_test, predict))
-                fold_no += 1
-                continue
-
-            predict = (predict_prob > prob_cutoff).astype(int)  # set cutoff for 1 or 0 label with keras
-
-            loss, accuracy, precision = model.evaluate(x_test, y_test, verbose=True)
-            f1 = f1_score(y_test, predict)
-            recall = recall_score(y_test, predict)
-            mcc = matthews_corrcoef(y_test, predict)
-            roc_auc = roc_auc_score(y_test, predict)
-
-            # append scores
-            loss_list.append(loss)
-            acc_list.append(accuracy)
-            precision_list.append(precision)
-            f1_list.append(f1)
-            recall_list.append(recall)
-            mcc_list.append(mcc)
-            roc_auc_score_list.append(roc_auc)
-
-            fold_no += 1
-
-        # regression results follow the same layout as the sklearn regression scores with the loss added
-        if task == "regression":
-            results_dict = {"Model": model_name, "Loss": loss_list, "R2": r2_list, "RMSE": rmse_list, "MAE": mae_list,
-                            "Loss_avg": np.mean(loss_list), "R2_avg": np.mean(r2_list), "RMSE_avg": np.mean(rmse_list),
-                            "MAE_avg": np.mean(mae_list)}
-            return results_dict
-
-        # get score averages
-        results_dict = CrossVal.setup_results_dict(acc_list, f1_list, mcc_list, model_name, precision_list, recall_list,
-                                                   roc_auc_score_list, loss_list, if_keras=True)
-
-        return results_dict
+        return CrossVal.setup_results_dict(
+            acc_list,
+            f1_list,
+            mcc_list,
+            model_name,
+            precision_list,
+            recall_list,
+            roc_auc_score_list,
+            loss_list,
+            if_keras=True,
+        )
 
     @staticmethod
     def setup_results_dict(acc_list, f1_list, mcc_list, model_name, precision_list, recall_list, roc_auc_score_list,
@@ -750,13 +841,13 @@ class CrossVal(Splitter):
         results_dict = {}
 
         if if_keras:
-            loss_mean = np.mean(loss_list)
-            acc_mean = np.mean(acc_list)
-            f1_mean = np.mean(f1_list)
-            recall_mean = np.mean(recall_list)
-            precision_mean = np.mean(precision_list)
-            mcc_mean = np.mean(mcc_list)
-            roc_auc_mean = np.mean(roc_auc_score_list)
+            loss_mean = float(np.mean(loss_list))
+            acc_mean = float(np.mean(acc_list))
+            f1_mean = float(np.mean(f1_list))
+            recall_mean = float(np.mean(recall_list))
+            precision_mean = float(np.mean(precision_list))
+            mcc_mean = float(np.mean(mcc_list))
+            roc_auc_mean = float(np.mean(roc_auc_score_list))
             results_dict["Model"] = model_name
             results_dict["Loss"] = loss_list
             results_dict["Accuracy"] = acc_list

@@ -1,19 +1,24 @@
 """
 Script to run sklearn and xgb hyperparameter optimizations.
 """
-import pandas as pd
-import numpy as np
+from collections.abc import Callable, Iterable
 import json
+from typing import Optional, Union
+
+import numpy as np
 import optuna
 from optuna.samplers import TPESampler
-from typing import Optional, Union, Iterable, Callable
+import pandas as pd
 from sklearn.base import BaseEstimator
-from sklearn.metrics import accuracy_score, precision_score, matthews_corrcoef, r2_score
+from sklearn.metrics import accuracy_score, matthews_corrcoef, precision_score, r2_score
 from xgboost import XGBClassifier
+
+from mminer.hyperparams.optimization import Optimization
+from mminer.models.model_constants import PARAM_TASKS
 from mminer.models.skmodels import Models
 from mminer.models.split import CrossVal
-from mminer.models.model_constants import PARAM_TASKS
-from mminer.hyperparams.optimization import Optimization
+
+__all__ = ["Sklearn_opt"]
 
 
 # For XGBoost reference
@@ -160,39 +165,16 @@ class Sklearn_opt(Optimization):
         model = _pull_model(model, task=self.task)
 
         # set params
-        if not isinstance(params, (dict, str)):
-            raise ValueError("Parameters must be given as a dictionary or a string to a json file!")
-        elif isinstance(params, str):
-            with open(params, 'r') as f:
+        if isinstance(params, str):
+            with open(params, "r", encoding="utf-8") as f:
                 params = json.load(f)
-        elif params is None:
-            raise ValueError("Parameters cannot be None!")
-        else:
-            pass
+        if not isinstance(params, dict):
+            raise ValueError("Parameters must be given as a dictionary or a string to a json file!")
 
         # set params
         model = model.set_params(**params)
 
         return model
-
-    @staticmethod
-    def best_solutions(space: optuna.study, savepath: Optional[str] = None):
-        """
-        Save solutions as txt file.
-        :param space: optuna.study
-            The search space obtained from opt_model.
-        :param savepath: str
-            Save path for best solutions. Will be saved as a json file.
-        :return: dict of best solutions
-        """
-        params = space.best_params
-
-        if savepath:
-            import json
-            with open(savepath, "w") as f:
-                json.dump(params, f, indent=4)
-
-        return params
 
     def _trial_space(self, trial, verbose=False):
         """Function to build and score model"""
@@ -283,7 +265,7 @@ class Sklearn_opt(Optimization):
             return opt_score
 
 
-"""Support Functions"""
+# Support functions
 
 
 def _get_test_params(model=None, task="classification"):

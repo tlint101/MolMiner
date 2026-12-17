@@ -1,103 +1,239 @@
 """
-Script to run hyperparameter optimizations.
+Keras hyperparameter optimization and TensorFlow-free Optuna pruning utilities.
 """
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
 import json
-import pandas as pd
+import math
+from typing import Any
+import warnings
+
 import numpy as np
 import optuna
 from optuna.samplers import TPESampler
-from typing import Optional, Union, Iterable, Callable
+import pandas as pd
 from sklearn.metrics import r2_score
-from mminer.models.split import CrossVal
+
+from mminer._backend import (
+    as_float32_array,
+    clear_backend_memory,
+    get_device,
+    get_keras_backend,
+    import_keras,
+    set_seed,
+)
 from mminer.hyperparams.optimization import Optimization
+from mminer.models.split import CrossVal
 
-# Set keras backed dependencies and MacOS MPS Fallback to CPU if needed
-import os
+keras = import_keras()
 
-os.environ["KERAS_BACKEND"] = "torch"
+__all__ = ["Keras_opt", "KerasPruningCallback"]
 
-import xgboost  # load xgboost first to avoid torch crash
-import torch
-import keras
-from keras.src.metrics import Recall
-from keras.src.regularizers import L1, L2, L1L2
-from keras._tf_keras.keras.models import Sequential
-from keras._tf_keras.keras.layers import Dense, Dropout, Input
-from keras._tf_keras.keras.optimizers import *
-from keras._tf_keras.keras.metrics import Precision, RootMeanSquaredError
-from keras._tf_keras.keras.callbacks import EarlyStopping
+_SUPPORTED_TASKS: tuple[str, ...] = ("classification", "regression")
+_DEFAULT_ACTIVATIONS: tuple[str, ...] = ("relu", "tanh", "sigmoid", "selu", "elu")
+_DEFAULT_OPTIMIZERS: tuple[str, ...] = (
+    "SGD",
+    "RMSprop",
+    "Adam",
+    "Adadelta",
+    "Adagrad",
+    "Nadam",
+    "Ftrl",
+)
+_DEFAULT_REGULARIZERS: tuple[str, ...] = ("l1", "l2", "l1l2")
 
-# For XGBoost reference
-# https://www.kaggle.com/code/mh0386/facial-emotions-detection#SVM
+_OPTIMIZERS: dict[str, type[keras.optimizers.Optimizer]] = {
+    "adam": keras.optimizers.Adam,
+    "sgd": keras.optimizers.SGD,
+    "rmsprop": keras.optimizers.RMSprop,
+    "adagrad": keras.optimizers.Adagrad,
+    "nadam": keras.optimizers.Nadam,
+    "adadelta": keras.optimizers.Adadelta,
+    "ftrl": keras.optimizers.Ftrl,
+}
 
-# set fallback
-if torch.cuda.is_available():
-    DEFAULT_DEVICE = "cuda"
-elif torch.backends.mps.is_available():
-    DEFAULT_DEVICE = "mps"
-else:
-    DEFAULT_DEVICE = "cpu"
+
+def _build_optimizer(
+    name: str | None,
+    learning_rate: float | None,
+    momentum: float | None = None,
+) -> keras.optimizers.Optimizer:
+    """Support function to instantiate a Keras optimizer from trial parameters."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Unsupported optimizer: {name!r}. Choose from: {list(_OPTIMIZERS)}")
+    if learning_rate is None:
+        raise ValueError("Optimizer learning rate ('lr') must be provided.")
+    key = name.strip().lower()
+    opt_cls = _OPTIMIZERS.get(key)
+    if opt_cls is None:
+        raise ValueError(f"Unsupported optimizer: {name!r}. Choose from: {list(_OPTIMIZERS)}")
+    if key == "sgd":
+        return opt_cls(
+            learning_rate=float(learning_rate),
+            momentum=0.0 if momentum is None else float(momentum),
+        )
+    return opt_cls(learning_rate=float(learning_rate))
+
+
+def _build_regularizer(
+    reg_type: str | None,
+    l1_lambda: float | None,
+    l2_lambda: float | None,
+) -> keras.regularizers.Regularizer | None:
+    """Support function to instantiate a Keras kernel regularizer from trial parameters."""
+    if reg_type is None:
+        return None
+    if not isinstance(reg_type, str) or not reg_type.strip():
+        raise ValueError(f"Unsupported regularizer: {reg_type!r}. Choose from: {list(_DEFAULT_REGULARIZERS)}")
+    key = reg_type.strip().lower()
+    builders: dict[str, Callable[[], keras.regularizers.Regularizer]] = {
+        "l1": lambda: keras.regularizers.L1(0.01 if l1_lambda is None else l1_lambda),
+        "l2": lambda: keras.regularizers.L2(0.01 if l2_lambda is None else l2_lambda),
+        "l1l2": lambda: keras.regularizers.L1L2(
+            l1=0.0 if l1_lambda is None else l1_lambda,
+            l2=0.0 if l2_lambda is None else l2_lambda,
+        ),
+    }
+    builder = builders.get(key)
+    if builder is None:
+        raise ValueError(f"Unsupported regularizer: {reg_type!r}. Choose from: {list(builders)}")
+    return builder()
+
+
+def _is_nonfinite_training_error(exc: Exception) -> bool:
+    """Support function to detect diverged NaN/Inf numeric errors raised during a trial."""
+    msg = str(exc).lower()
+    return any(token in msg for token in ("nan", "infinity", "inf ", "too large for dtype"))
+
+
+class KerasPruningCallback(keras.callbacks.Callback):
+    """
+    Lightweight, TensorFlow-free Optuna pruning callback for Keras 3 backends.
+
+    Reports a monitored epoch metric to an Optuna trial after every epoch and
+    raises :class:`optuna.TrialPruned` when the study pruner decides to stop
+    the trial early. Works natively on both ``torch`` and ``mlx`` backends
+    without importing TensorFlow.
+    """
+
+    def __init__(
+        self,
+        trial: optuna.Trial,
+        monitor: str = "val_loss",
+        negate: bool = False,
+    ) -> None:
+        """
+        Initialize the Keras 3 Optuna pruning callback.
+
+        :param trial: optuna.Trial
+            Active Optuna trial to report intermediate epoch values to.
+        :param monitor: str
+            Metric key in Keras ``logs`` to monitor. Defaults to ``"val_loss"``.
+        :param negate: bool
+            If ``True``, report ``-float(score)`` to Optuna so lower-is-better
+            metrics such as ``"val_loss"`` align with ``direction="maximize"``
+            studies. Defaults to ``False``.
+        """
+        super().__init__()
+        self._trial = trial
+        self._monitor = monitor
+        self._negate = negate
+
+    def on_epoch_end(self, epoch: int, logs: dict[str, float] | None = None) -> None:
+        """
+        Report the monitored metric at the end of an epoch and prune if requested.
+
+        :param epoch: int
+            Zero-based epoch index reported as the Optuna step.
+        :param logs: dict[str, float] | None
+            Metric dictionary emitted by Keras at the end of the epoch.
+        :return: None
+        :raises optuna.TrialPruned: If ``trial.should_prune()`` returns ``True``.
+        """
+        logs = logs or {}
+        score = logs.get(self._monitor)
+        if score is None:
+            warnings.warn(
+                f"Metric {self._monitor!r} is missing from epoch {epoch} logs "
+                f"(available: {sorted(logs)}); skipping Optuna pruning report.",
+                stacklevel=2,
+            )
+            return
+
+        value = float(score)
+        reported = -value if self._negate else value
+        self._trial.report(reported, step=epoch)
+        if self._trial.should_prune():
+            raise optuna.TrialPruned(
+                f"Trial pruned at epoch {epoch} ({self._monitor}={value:.6g})."
+            )
 
 
 class Keras_opt(Optimization):
-    def __init__(self,
-                 x_train: Optional[Union[np.array, pd.DataFrame]] = None,
-                 x_test: Optional[Union[np.array, pd.DataFrame]] = None,
-                 y_train: Optional[Union[np.array, pd.DataFrame]] = None,
-                 y_test: Optional[Union[np.array, pd.DataFrame]] = None,
-                 features: Optional[Union[np.array, pd.DataFrame]] = None,
-                 labels: Optional[Union[np.array, pd.DataFrame]] = None,
-                 feat_cols: Optional[Union[list, str]] = None,
-                 activity_cols: Optional[Union[list, str]] = None,
-                 model: Optional[Union[keras.Model]] = None,
-                 cv: Optional[int] = None,
-                 precision_weight: float = 0,
-                 loss_weight: float = 1.0,
-                 task: str = "classification"
-                 ):
-        """
-        Initialize KerasGA. These inputs are optional, however, giving the parameters when initializing the class
-        should make the optimization process easier.
-        :param x_train: Optional[Union[np.array, pd.DataFrame]]
-            Input the training features for the given problem.
-        :param x_test: Optional[Union[np.array, pd.DataFrame]]
-            Input the testing features for the given problem.
-        :param y_train: Optional[Union[np.array, pd.DataFrame]]
-            Input the training labels for the given problem.
-        :param y_test: Optional[Union[np.array, pd.DataFrame]]
-            Input the testing labels for the given problem.
-        :param features: Optional[Union[np.array, pd.DataFrame]]
-            Input the features for the entire dataset.
-        :param labels: Optional[Union[np.array, pd.DataFrame]]
-            Input the labels for the entire dataset.
-        :param feat_cols: Optional[Union[list, str]]
-            Set the data corresponding to the feature columns.
-        :param activity_cols: Optional[Union[list, str]]
-            Set the data corresponding to the activity columns.
-        :param model: Optional[Union[keras.Model]]
-            Set model to optimize. If none given, models can be called using the class methods.
-        :param cv: Optional[int]
-            Set the number of cv folds. found with the dataset. The features/labels/train/test sets should have the
-            corresponding cv folds labeled.
-        :param precision_weight: float
-            Set the weight for precision score. The value should be between 0 and 1. The corresponding weight for
-            accuracy will be calculated as 1 - precision_weight, adjusted to the weight of the loss. Precision weight
-            defaults to 0.
-        :param loss_weight: float
-            Set the weight for loss score. The value should be between 0 and 1. This will adjust the weight for the
-            model score as (w_acc * val_acc) + (w_prec * val_prec) + (w_loss * n_loss), with the w_acc and w_prec
-            adjusted from the loss_weight.
-        :param task: str
-            Set the task as 'classification' or 'regression'. Defaults to 'classification'. The task sets the output
-            layer, loss and metrics of the model: classification uses a sigmoid output with binary_crossentropy,
-            regression uses a linear output with mse. Regression models are scored by R2 only, so precision_weight and
-            loss_weight are not used and the direction in opt_model() should stay as 'maximize'.
-        """
-        tasks = ["classification", "regression"]
-        if task not in tasks:
-            raise ValueError(f"Task '{task}' is not supported. Choose from: {tasks}")
-        self.task = task
+    """
+    Optuna hyperparameter optimizer for Keras 3 MLP classification and regression models.
+    """
 
+    def __init__(
+        self,
+        x_train: np.ndarray | pd.DataFrame | None = None,
+        x_test: np.ndarray | pd.DataFrame | None = None,
+        y_train: np.ndarray | pd.DataFrame | None = None,
+        y_test: np.ndarray | pd.DataFrame | None = None,
+        features: np.ndarray | pd.DataFrame | None = None,
+        labels: np.ndarray | pd.DataFrame | None = None,
+        feat_cols: list[str] | str | None = None,
+        activity_cols: list[str] | str | None = None,
+        model: keras.Model | None = None,
+        cv: int | None = None,
+        precision_weight: float = 0,
+        loss_weight: float = 1.0,
+        task: str = "classification",
+    ) -> None:
+        """
+        Initialize Keras hyperparameter optimization.
+
+        :param x_train: np.ndarray | pd.DataFrame | None
+            Training feature matrix for single-split optimization.
+        :param x_test: np.ndarray | pd.DataFrame | None
+            Validation feature matrix for single-split optimization.
+        :param y_train: np.ndarray | pd.DataFrame | None
+            Training labels for single-split optimization.
+        :param y_test: np.ndarray | pd.DataFrame | None
+            Validation labels for single-split optimization.
+        :param features: np.ndarray | pd.DataFrame | None
+            Full dataset features (with cross-validation fold columns when ``cv`` is set).
+        :param labels: np.ndarray | pd.DataFrame | None
+            Full dataset labels (with cross-validation fold columns when ``cv`` is set).
+        :param feat_cols: list[str] | str | None
+            Feature column prefix or prefixes used to infer model input shape from CV tables.
+        :param activity_cols: list[str] | str | None
+            Target column name or names.
+        :param model: keras.Model | None
+            Optional pre-built Keras model associated with this optimizer.
+        :param cv: int | None
+            Number of cross-validation folds present in ``features`` and ``labels``.
+        :param precision_weight: float
+            Weight in ``[0.0, 1.0]`` assigned to validation precision relative to accuracy
+            after accounting for ``loss_weight``. Defaults to ``0``.
+        :param loss_weight: float
+            Weight in ``[0.0, 1.0]`` assigned to normalized validation loss ``1 / (1 + val_loss)``
+            in the classification objective. Defaults to ``1.0``.
+        :param task: str
+            Task type: ``"classification"`` (sigmoid output, ``binary_crossentropy``) or
+            ``"regression"`` (linear output, ``mse``, scored by ``R2``). Defaults to
+            ``"classification"``.
+        :raises ValueError: If ``task`` is unsupported or weights lie outside ``[0.0, 1.0]``.
+        """
+        if task not in _SUPPORTED_TASKS:
+            raise ValueError(f"Task {task!r} is not supported. Choose from: {list(_SUPPORTED_TASKS)}")
+        if not 0.0 <= precision_weight <= 1.0:
+            raise ValueError(f"precision_weight must be between 0.0 and 1.0, got {precision_weight}.")
+        if not 0.0 <= loss_weight <= 1.0:
+            raise ValueError(f"loss_weight must be between 0.0 and 1.0, got {loss_weight}.")
+
+        self.task = task
         super().__init__(x_train, x_test, y_train, y_test, features, labels, model, cv)
         self.feat_cols = feat_cols
         self.activity_cols = activity_cols
@@ -105,361 +241,471 @@ class Keras_opt(Optimization):
         self.loss_w = loss_weight
 
     def opt_model(
-            self,  # Define the search space
-            n_trials: int = 10,
-            direction: str = "maximize",
-            patience: int = 30,
-            max_layer: int = 3,
-            units: tuple = (10, 100),
-            unit_decay: tuple = (0, 0.5),
-            batch_size: tuple = (10, 50),
-            epochs: tuple[int, int] = (25, 50),
-            activation: list = ["relu", "tanh", "sigmoid", "selu", "elu"],
-            optimizers: list = ["SGD", "RMSprop", "Adam", "Adadelta", "Adagrad", "Nadam", "Ftrl"],
-            learning_rate: tuple = (0.00001, 0.01),
-            regularizer: list = ["l1", "l2", "l1l2"],
-            max_dropout: float = 0.5,
-            progress: bool = True,
-            callbacks: Optional[Iterable[Callable[[optuna.Study, optuna.trial.FrozenTrial], None]]] = None,
-            timeout: int = None,
-            n_jobs: int = -1,
-            seed: int = 42,
-    ):
+        self,
+        n_trials: int = 10,
+        direction: str = "maximize",
+        patience: int = 30,
+        max_layer: int = 3,
+        units: tuple[int, int] = (10, 100),
+        unit_decay: tuple[float, float] = (0.0, 0.5),
+        batch_size: tuple[int, int] = (10, 50),
+        epochs: tuple[int, int] = (25, 50),
+        activation: Sequence[str] | None = None,
+        optimizers: Sequence[str] | None = None,
+        learning_rate: tuple[float, float] = (0.00001, 0.01),
+        regularizer: Sequence[str] | None = None,
+        max_dropout: float = 0.5,
+        progress: bool = True,
+        callbacks: Iterable[Callable[[optuna.Study, optuna.trial.FrozenTrial], None]] | None = None,
+        timeout: int | None = None,
+        n_jobs: int = 1,
+        seed: int = 42,
+        pruning: bool = True,
+        pruner: optuna.pruners.BasePruner | None = None,
+    ) -> optuna.Study:
         """
-        Generate an optimized keras model using the GA algorithm.
+        Optimize a Keras MLP architecture and hyperparameters using Optuna.
+
+        Each trial clears the Keras session and backend cache in a ``finally`` block.
+        On the ``"mlx"`` backend, ``n_jobs`` must stay ``1`` because MLX arrays have strict
+        thread affinity; for very large sweeps across varied model shapes on Apple Silicon,
+        consider setting ``mx.set_cache_limit()`` / ``mx.set_memory_limit()`` or isolating
+        chunks in ``"spawn"`` subprocesses because ``mx.clear_cache()`` does not evict
+        compiled graph trace caches.
+
         :param n_trials: int
-            Set the number of trials during optimization.
+            Number of Optuna trials to evaluate.
         :param direction: str
-            Set the direction of the optimization. Can be "maximize" or "minimize". Both tasks give a score where
-            higher is better (classification: weighted accuracy/precision/loss, regression: R2), so keep it as
-            maximize.
+            Optimization direction, either ``"maximize"`` or ``"minimize"``. Both
+            classification and regression objectives are higher-is-better, so keep
+            ``"maximize"`` unless using a custom objective.
         :param patience: int
-            Set the number of patience for early stopping. This param is not optimized and should be set by the user.
-            Defaults to 30.
+            Epoch patience for Keras ``EarlyStopping`` monitored on ``"val_loss"``.
         :param max_layer: int
-            Determines the maximum number of layers to generate for the Keras model.
-        :param units: tuple
-            Define the size of the dense layer neurons.
-        :param unit_decay: tuple
-            Set the option to reduce the number of units for each layer.
-        :param batch_size: tuple
-            Define the size of the subset of training dataset before backpropagation occurs.
-        :param epochs: int
-            An epoch is one pass of the entire training dataset. Otherwise, known as how many times the model goes
-            through the training dataset.
-        :param activation: list
-            Activation functions to transform the neuron input values. None will default to ["relu", "sigmoid", "tanh"].
-        :param optimizers: dict
-            A list of Keras optimizers. If None, will default to all available optimizers.
-        :param learning_rate: tuple
-            Set the range for the learning rate of optimizers
-        :param regularizer: list
-            Set the different regularizers for use. This will be used for kernal_regularizer only.
+            Maximum number of hidden ``Dense`` layers to search.
+        :param units: tuple[int, int]
+            Inclusive ``(min_units, max_units)`` search range for the first hidden layer.
+        :param unit_decay: tuple[float, float]
+            ``(low, high)`` range for multiplicative per-layer unit decay.
+        :param batch_size: tuple[int, int]
+            Inclusive ``(min_batch, max_batch)`` search range for training batch size.
+        :param epochs: tuple[int, int]
+            Inclusive ``(min_epochs, max_epochs)`` search range for training epochs.
+        :param activation: Sequence[str] | None
+            Candidate activation functions. Defaults to
+            ``["relu", "tanh", "sigmoid", "selu", "elu"]`` when ``None``.
+        :param optimizers: Sequence[str] | None
+            Candidate Keras optimizer names. Defaults to
+            ``["SGD", "RMSprop", "Adam", "Adadelta", "Adagrad", "Nadam", "Ftrl"]`` when ``None``.
+        :param learning_rate: tuple[float, float]
+            Log-uniform ``(low, high)`` learning-rate search range.
+        :param regularizer: Sequence[str] | None
+            Candidate kernel regularizer types. Defaults to ``["l1", "l2", "l1l2"]`` when ``None``.
         :param max_dropout: float
-            Set the dropout rate. This is used to help prevent overfitting.
+            Upper bound for per-layer dropout rate sampled in ``[0.0, max_dropout]``.
         :param progress: bool
-            Set progress bar for optimization.
-        :param callbacks:
-            Set the callbacks during model optimization.
-        :param timeout: int
-            Add a timeout to stop the model. Time must be in seconds. If set to None, trial will run until trials finish.
-        :param n_jobs: Union[list,int]
-            Select number of threads to use for parallelization. Must be an integer >= 1.
+            Whether to display Optuna's progress bar.
+        :param callbacks: Iterable[Callable[[optuna.Study, optuna.trial.FrozenTrial], None]] | None
+            Optional Optuna study-level callbacks (such as ``mminer.hyperparams.EarlyStopping``).
+        :param timeout: int | None
+            Optional optimization wall-clock timeout in seconds.
+        :param n_jobs: int
+            Number of parallel Optuna worker threads. Defaults to ``1``. Must be ``1`` on
+            the ``"mlx"`` backend; values other than ``1`` emit a warning on GPU PyTorch.
         :param seed: int
-            Set random seed for reproducibility.
-        :return:
+            Random seed applied to Python, NumPy, Keras/backend RNG, and Optuna ``TPESampler``.
+        :param pruning: bool
+            If ``True`` and ``self.cv is None``, attach :class:`KerasPruningCallback` to
+            prune unpromising epochs via Optuna's pruner. Skipped during cross-validation so
+            fold epochs do not collide. Defaults to ``True``.
+        :param pruner: optuna.pruners.BasePruner | None
+            Optional custom Optuna pruner passed to ``optuna.create_study()``. Uses Optuna's
+            default ``MedianPruner`` when ``pruning=True`` and ``pruner is None``.
+        :return: optuna.Study
+            Completed Optuna study containing all trials and best parameters.
+        :raises ValueError: If ``n_jobs != 1`` on the ``"mlx"`` backend.
         """
-        # set seed
+        if n_jobs != 1:
+            backend = get_keras_backend()
+            if backend == "mlx":
+                raise ValueError(
+                    "n_jobs != 1 is not supported with the 'mlx' backend because MLX arrays "
+                    "cannot be evaluated off their creator thread. Use n_jobs=1 (or isolate "
+                    "trials in 'spawn' subprocesses)."
+                )
+            if backend == "torch":
+                device = get_device()
+                if device != "cpu":
+                    warnings.warn(
+                        f"Running Keras_opt.opt_model() with n_jobs={n_jobs} on PyTorch device "
+                        f"{device!r} may cause thread contention or GPU out-of-memory errors; "
+                        "prefer n_jobs=1.",
+                        stacklevel=2,
+                    )
+
+        activations = list(_DEFAULT_ACTIVATIONS) if activation is None else list(activation)
+        optimizer_choices = list(_DEFAULT_OPTIMIZERS) if optimizers is None else list(optimizers)
+        regularizer_choices = list(_DEFAULT_REGULARIZERS) if regularizer is None else list(regularizer)
+
+        search_space = {
+            "max_layer": max_layer,
+            "units": units,
+            "unit_decay": unit_decay,
+            "batch_size": batch_size,
+            "epochs": epochs,
+            "max_dropout": max_dropout,
+            "activations": activations,
+            "optimizers": optimizer_choices,
+            "learning_rate": learning_rate,
+            "regularizers": regularizer_choices,
+        }
+
+        # seed Python, NumPy, Keras/backend RNG, and Optuna sampler
+        set_seed(seed)
         sampler = TPESampler(seed=seed)
 
-        # set study
-        study = optuna.create_study(direction=direction, sampler=sampler)
+        study_kwargs: dict[str, Any] = {"direction": direction, "sampler": sampler}
+        if pruner is not None:
+            study_kwargs["pruner"] = pruner
+        elif not pruning:
+            study_kwargs["pruner"] = optuna.pruners.NopPruner()
 
+        study = optuna.create_study(**study_kwargs)
         study.optimize(
-            lambda trial: self._trial_space(trial, max_layer, units, unit_decay, batch_size, max_dropout, activation,
-                                            optimizers, epochs, learning_rate, regularizer, patience), n_jobs=n_jobs,
-            n_trials=n_trials, timeout=timeout, show_progress_bar=progress, callbacks=callbacks)
+            lambda trial: self._trial_space(
+                trial=trial,
+                search_space=search_space,
+                patience=patience,
+                pruning=pruning,
+                direction=direction,
+            ),
+            n_jobs=n_jobs,
+            n_trials=n_trials,
+            timeout=timeout,
+            show_progress_bar=progress,
+            callbacks=callbacks,
+        )
 
         return study
 
-    @staticmethod
-    def best_solutions(space: optuna.study, savepath: Optional[str] = None):
+    def build_opt_model(
+        self,
+        params: dict[str, Any] | str | None = None,
+        metrics: str | list[Any] = "mini",
+        patience: int = 30,
+    ) -> keras.Sequential:
         """
-        Save solutions as txt file.
-        :param space: optuna.study
-            The search space obtained from opt_model.
-        :param savepath: str
-            Save path for best solutions. Will be saved as a json file.
-        :return: dict of best solutions
-        """
-        params = space.best_params
+        Build and compile a Keras model from an optimized hyperparameter dictionary or JSON path.
 
-        if savepath:
-            import json
-            with open(savepath, "w") as f:
-                json.dump(params, f, indent=4)
-
-        return params
-
-    def build_opt_model(self, params: Union[dict, str] = None, metrics: Union[str, list] = "mini", patience: int = 30):
-        """
-        Create an optimized model from the best parameters.
-        :param params: Union[dict, str]
-            The best parameters obtained from keras optimization. Must be in dict format. The Keras model will then be
-            created from the input dictionary params.
-        :param metrics: Union[str, list]
-            Set the type of metrics to output of the model. Can be 'mini' or 'all' is supported, and will produce
-            ['accuracy', 'precision'] or ['accuracy', Precision(), Recall()], respectively. For regression models,
-            'mini' or 'all' will produce ['mae'] or ['mae', RootMeanSquaredError()]. If a list is given, items
-            must correspond to Keras metric classes.
+        :param params: dict[str, Any] | str | None
+            Hyperparameter dictionary (for example from ``best_solutions()``) or path to a JSON file.
+        :param metrics: str | list[Any]
+            Metric preset (``"mini"`` or ``"all"``) or explicit list of Keras metrics. For
+            classification, ``"mini"`` compiles ``["accuracy", Precision(name="precision")]`` and
+            ``"all"`` adds ``Recall(name="recall")``. For regression, ``"mini"`` compiles
+            ``["mae"]`` and ``"all"`` adds ``RootMeanSquaredError(name="rmse")``.
         :param patience: int
-            Set the model early stopping. Defaults to 30.
-        :return:
+            Early stopping patience passed to the internal builder. Defaults to ``30``.
+        :return: keras.Sequential
+            Compiled Keras ``Sequential`` model ready for training.
+        :raises ValueError: If ``params`` is not a dictionary or valid JSON file path.
         """
-
-        # set params
-        if not isinstance(params, (dict, str)):
-            raise ValueError("Parameters must be given as a dictionary or a string to a json file!")
-        elif isinstance(params, str):
-            with open(params, 'r') as f:
+        if isinstance(params, str):
+            with open(params, "r", encoding="utf-8") as f:
                 params = json.load(f)
-        elif params is None:
-            raise ValueError("Parameters cannot be None!")
-        else:
-            pass
+        if not isinstance(params, dict):
+            raise ValueError("Parameters must be given as a dictionary or a path to a JSON file.")
 
-        # set model shape
         shape = self._input_shape()
-
-        # set input dictionary into settings, else set to None
-        activation = params.get("activation", None)
-        dropout = params.get("dropout", None)
-        l1_lambda = params.get("l1_lambda", None)
-        l2_lambda = params.get("l2_lambda", None)
-        learning_rate = params.get("lr", None)
-        momentum = params.get("momentum", None)
-        n_layers = params.get("n_layers", None)
-        optimizer = params.get("optimizer", None)
-        reg_type = params.get("regularizer", None)  # name of the trial param set in _trial_space
-        units = params.get("units", None)
-        unit_decay = params.get("unit_decay", None)
-
-        # build model
-        trial_model, trial_callback = self._build_model(shape, activation, dropout, l1_lambda, l2_lambda, learning_rate,
-                                                        momentum, n_layers, optimizer, reg_type, units, unit_decay,
-                                                        patience, metrics=metrics)
-
+        trial_model, _ = self._build_model(
+            shape=shape,
+            params=params,
+            patience=patience,
+            metrics=metrics,
+        )
         return trial_model
 
-    def _trial_space(self, trial, max_layer, units, unit_decay, batch_size, max_dropout, activations, optimizers,
-                     epochs, learning_rate, regularizer, patience):
-        # hyperparams for tuning
-        global trial_opt
-        n_layers = trial.suggest_int("n_layers", 1, max_layer)
-        units = trial.suggest_int("units", units[0], units[1])
-        batch_size = trial.suggest_int("batch_size", batch_size[0], batch_size[1])
-        dropout = trial.suggest_float("dropout", 0, max_dropout)
-        activation = trial.suggest_categorical("activation", activations)
-        epochs = trial.suggest_int("epochs", epochs[0], epochs[1])
+    def _trial_space(
+        self,
+        trial: optuna.Trial,
+        search_space: dict[str, Any],
+        patience: int,
+        pruning: bool,
+        direction: str,
+    ) -> float:
+        """Support function to sample trial hyperparameters and evaluate the model."""
+        params: dict[str, Any] = {
+            "n_layers": trial.suggest_int("n_layers", 1, search_space["max_layer"]),
+            "units": trial.suggest_int("units", search_space["units"][0], search_space["units"][1]),
+            "batch_size": trial.suggest_int(
+                "batch_size", search_space["batch_size"][0], search_space["batch_size"][1]
+            ),
+            "dropout": trial.suggest_float("dropout", 0.0, search_space["max_dropout"]),
+            "activation": trial.suggest_categorical("activation", search_space["activations"]),
+            "epochs": trial.suggest_int("epochs", search_space["epochs"][0], search_space["epochs"][1]),
+            "unit_decay": trial.suggest_float(
+                "unit_decay", search_space["unit_decay"][0], search_space["unit_decay"][1]
+            ),
+            "optimizer": trial.suggest_categorical("optimizer", search_space["optimizers"]),
+            "lr": trial.suggest_float(
+                "lr", search_space["learning_rate"][0], search_space["learning_rate"][1], log=True
+            ),
+        }
+        params["momentum"] = (
+            trial.suggest_float("momentum", 0.0, 0.9) if params["optimizer"].lower() == "sgd" else 0.0
+        )
+        params["regularizer"] = trial.suggest_categorical("regularizer", search_space["regularizers"])
+        params["l1_lambda"] = trial.suggest_float("l1_lambda", 1e-5, 1e-2, log=True)
+        params["l2_lambda"] = trial.suggest_float("l2_lambda", 1e-5, 1e-2, log=True)
 
-        # determine reduction of unit decay for each layer
-        unit_decay = trial.suggest_float("unit_decay", unit_decay[0], unit_decay[1])
+        return self._opt_score(
+            params=params,
+            patience=patience,
+            cv=self.cv,
+            trial=trial if pruning else None,
+            direction=direction,
+        )
 
-        # optimizers
-        optimizer = trial.suggest_categorical("optimizer", optimizers)
-        # optimizer hyperparameters
-        learning_rate = trial.suggest_float("lr", learning_rate[0], learning_rate[1], log=True)
-        momentum = trial.suggest_float("momentum", 0.0, 0.9) if optimizer.lower() == "sgd" else 0.0
-
-        # set regularizers
-        reg_type = trial.suggest_categorical("regularizer", regularizer)
-        # set regularizer strength
-        l1_lambda = trial.suggest_float("l1_lambda", 1e-5, 1e-2, log=True)
-        l2_lambda = trial.suggest_float("l2_lambda", 1e-5, 1e-2, log=True)
-
-        # build, fit, and obtain model scores
-        score = self._opt_score(activation, dropout, l1_lambda, l2_lambda, learning_rate, momentum, n_layers,
-                                optimizer, reg_type, units, unit_decay, batch_size, epochs, patience, cv=self.cv)
-
-        return score
-
-    def _input_shape(self):
-        """support function to get the input shape of the model"""
+    def _input_shape(self) -> tuple[int]:
+        """Support function to get the input shape of the model."""
         # models without cv are fitted on x_train
         if self.cv is None and self.x_train is not None:
-            return (self.x_train.shape[1],)
-        # features from CrossVal hold the CV labels, feat_cols is used to count the feature columns only
+            x_arr = self.x_train if hasattr(self.x_train, "shape") else np.asarray(self.x_train)
+            return (x_arr.shape[1],)
+        # features from CrossVal hold the CV labels; feat_cols selects the feature columns only
         if self.feat_cols is not None:
             return (CrossVal().slice_data(data=self.features, cols=self.feat_cols).shape[1],)
-        return (self.features.shape[1],)
+        if self.features is not None:
+            f_arr = self.features if hasattr(self.features, "shape") else np.asarray(self.features)
+            return (f_arr.shape[1],)
+        raise ValueError(
+            "Cannot infer input shape: provide 'x_train' or 'features' when initializing Keras_opt."
+        )
 
-    def _opt_score(self, activation, dropout, l1_lambda, l2_lambda, learning_rate, momentum, n_layers, optimizer,
-                   reg_type, units, unit_decay, batch_size, epochs, patience, cv):
-        """support function to fit the model and get the score"""
-        if cv is None:
-            try:
-                # build model
-                shape = self._input_shape()
-                trial_model, trial_callback = self._build_model(shape, activation, dropout, l1_lambda, l2_lambda,
-                                                                learning_rate, momentum, n_layers, optimizer, reg_type,
-                                                                units, unit_decay, patience)
+    def _weighted_classification_score(
+        self,
+        val_loss: float,
+        val_acc: float,
+        val_prec: float,
+    ) -> float:
+        """Support function to compute the weighted classification objective score."""
+        n_loss = 1.0 / (1.0 + val_loss)
+        t_weight = 1.0 - self.loss_w
+        w_prec = t_weight * self.precision_w
+        w_acc = t_weight - w_prec
+        return float((w_acc * val_acc) + (w_prec * val_prec) + (self.loss_w * n_loss))
 
-                # fit model
-                trial_history = trial_model.fit(self.x_train, self.y_train, batch_size=batch_size, epochs=epochs,
-                                                validation_data=(self.x_test, self.y_test), callbacks=[trial_callback])
+    def _opt_score(
+        self,
+        params: dict[str, Any],
+        patience: int,
+        cv: int | None,
+        trial: optuna.Trial | None = None,
+        direction: str = "maximize",
+    ) -> float:
+        """Support function to build, fit, score, and clean up a single Optuna trial."""
+        trial_model: keras.Sequential | None = None
+        trial_callback: keras.callbacks.Callback | None = None
+        fit_callbacks: list[keras.callbacks.Callback] | None = None
+        trial_history: Any = None
 
-                # regression is scored by R2 only, the weights are not used
-                if self.task == "regression":
-                    return r2_score(self.y_test, trial_model.predict(self.x_test).ravel())
-            except (ValueError, TypeError) as e:
-                print(e, " Pruning...")
-                raise optuna.exceptions.TrialPruned()
-
-            # get scores
-            val_loss = np.mean(trial_history.history["val_loss"])
-            val_acc = np.mean(trial_history.history["val_accuracy"])
-            val_prec = np.mean(trial_history.history["val_precision"])
-
-            # convert loss from 0 to 1 scale
-            n_loss = 1 / (1 + val_loss)
-
-            # ensure weight input ranges from 0 to 1
-            assert 0.0 <= self.loss_w <= 1.0
-            assert 0.0 <= self.precision_w <= 1.0
-
-            # set weights, must total 1
-            t_weight = 1.0 - self.loss_w
-            w_prec = t_weight * self.precision_w
-            w_acc = t_weight - w_prec
-
-            # Final score (range 0 to 1)
-            score = (w_acc * val_acc) + (w_prec * val_prec) + (self.loss_w * n_loss)
-
-            return score
-        # get cv scores
-        else:
-            # build model. The shape is taken without the CV labels of the input table
+        try:
             shape = self._input_shape()
-            trial_model, trial_callback = self._build_model(shape, activation, dropout, l1_lambda, l2_lambda,
-                                                            learning_rate, momentum, n_layers, optimizer, reg_type,
-                                                            units, unit_decay, patience)
+            trial_model, trial_callback = self._build_model(
+                shape=shape,
+                params=params,
+                patience=patience,
+            )
+            batch_size = params["batch_size"]
+            epochs = params["epochs"]
 
-            # get cv scores
+            if cv is None:
+                if (
+                    self.x_train is None
+                    or self.y_train is None
+                    or self.x_test is None
+                    or self.y_test is None
+                ):
+                    raise ValueError(
+                        "x_train, y_train, x_test, and y_test must be provided when cv is None."
+                    )
+
+                x_train = as_float32_array(self.x_train)
+                x_test = as_float32_array(self.x_test)
+                y_train = as_float32_array(self.y_train)
+                y_test = as_float32_array(self.y_test)
+
+                fit_callbacks = [trial_callback]
+                if trial is not None:
+                    fit_callbacks.append(
+                        KerasPruningCallback(
+                            trial=trial,
+                            monitor="val_loss",
+                            negate=(direction.lower() == "maximize"),
+                        )
+                    )
+
+                trial_history = trial_model.fit(
+                    x_train,
+                    y_train,
+                    batch_size=batch_size,
+                    epochs=epochs,
+                    validation_data=(x_test, y_test),
+                    callbacks=fit_callbacks,
+                )
+
+                val_losses = np.asarray(trial_history.history.get("val_loss", []), dtype=float)
+                if val_losses.size == 0 or not np.all(np.isfinite(val_losses)):
+                    raise optuna.TrialPruned("Non-finite validation loss encountered during trial.")
+
+                # regression is scored by R2 only; classification weights are not used
+                if self.task == "regression":
+                    preds = np.asarray(trial_model.predict(x_test), dtype=float).ravel()
+                    if not np.all(np.isfinite(preds)):
+                        raise optuna.TrialPruned("Non-finite predictions encountered during regression trial.")
+                    score = float(r2_score(np.asarray(y_test, dtype=float).ravel(), preds))
+                    if not math.isfinite(score):
+                        raise optuna.TrialPruned("Non-finite R2 score encountered during regression trial.")
+                    return score
+
+                val_loss = float(np.mean(val_losses))
+                val_acc = float(np.mean(np.asarray(trial_history.history["val_accuracy"], dtype=float)))
+                val_prec = float(np.mean(np.asarray(trial_history.history["val_precision"], dtype=float)))
+                if not (math.isfinite(val_loss) and math.isfinite(val_acc) and math.isfinite(val_prec)):
+                    raise optuna.TrialPruned("Non-finite validation metrics encountered during trial.")
+
+                return self._weighted_classification_score(val_loss, val_acc, val_prec)
+
+            # cross-validation path (skip epoch-level pruning so fold epochs do not collide)
             cross_val = CrossVal(task=self.task)
-            try:
-                scores = cross_val.get_cv_scores(self.features, self.labels, model=trial_model, cv=self.cv,
-                                                 callbacks=trial_callback, epochs=epochs, batch_size=batch_size)
-            except (ValueError, TypeError) as e:
-                print(e, " Pruning...")
-                raise optuna.exceptions.TrialPruned()
+            scores = cross_val.get_cv_scores(
+                self.features,
+                self.labels,
+                model=trial_model,
+                cv=cv,
+                callbacks=trial_callback,
+                epochs=epochs,
+                batch_size=batch_size,
+            )
 
-            # regression is scored by R2 only, the weights are not used
             if self.task == "regression":
-                return scores["R2_avg"]
+                score = float(scores["R2_avg"])
+                if not math.isfinite(score):
+                    raise optuna.TrialPruned("Non-finite CV R2 score encountered during regression trial.")
+                return score
 
-            # get scores
-            val_loss = np.mean(scores.get("Loss"))
-            val_acc = np.mean(scores.get("Accuracy"))
-            val_prec = np.mean(scores.get("Precision"))
+            val_loss = float(np.mean(np.asarray(scores["Loss"], dtype=float)))
+            val_acc = float(np.mean(np.asarray(scores["Accuracy"], dtype=float)))
+            val_prec = float(np.mean(np.asarray(scores["Precision"], dtype=float)))
+            if not (math.isfinite(val_loss) and math.isfinite(val_acc) and math.isfinite(val_prec)):
+                raise optuna.TrialPruned("Non-finite CV metrics encountered during trial.")
 
-            # convert loss from 0 to 1 scale
-            n_loss = 1 / (1 + val_loss)
+            return self._weighted_classification_score(val_loss, val_acc, val_prec)
+        except optuna.TrialPruned:
+            raise
+        except FloatingPointError as exc:
+            raise optuna.TrialPruned(f"Numerical instability during trial: {exc}") from exc
+        except ValueError as exc:
+            if _is_nonfinite_training_error(exc):
+                raise optuna.TrialPruned(f"Non-finite values encountered during trial: {exc}") from exc
+            raise
+        finally:
+            del trial_history
+            del fit_callbacks
+            del trial_callback
+            del trial_model
+            clear_backend_memory()
 
-            # ensure weight input ranges from 0 to 1
-            assert 0.0 <= self.loss_w <= 1.0
-            assert 0.0 <= self.precision_w <= 1.0
+    def _build_model(
+        self,
+        shape: tuple[int, ...],
+        params: dict[str, Any],
+        patience: int,
+        metrics: str | list[Any] = "mini",
+    ) -> tuple[keras.Sequential, keras.callbacks.EarlyStopping]:
+        """Support function to build and compile a Keras model from trial parameters."""
+        n_layers = params.get("n_layers")
+        units = params.get("units")
+        if isinstance(n_layers, bool) or not isinstance(n_layers, (int, np.integer)) or int(n_layers) < 1:
+            raise ValueError(f"'n_layers' must be a positive integer, got {n_layers!r}.")
+        if isinstance(units, bool) or not isinstance(units, (int, np.integer)) or int(units) < 1:
+            raise ValueError(f"'units' must be a positive integer, got {units!r}.")
+        n_layers = int(n_layers)
+        units = int(units)
 
-            # set weights, must total 1
-            t_weight = 1.0 - self.loss_w
-            w_prec = t_weight * self.precision_w
-            w_acc = t_weight - w_prec
+        unit_decay = 0.0 if params.get("unit_decay") is None else float(params["unit_decay"])
+        activation = params.get("activation")
+        dropout = 0.0 if params.get("dropout") is None else float(params["dropout"])
+        reg_type = params.get("regularizer")
+        l1_lambda = params.get("l1_lambda")
+        l2_lambda = params.get("l2_lambda")
+        optimizer_name = params.get("optimizer")
+        learning_rate = params.get("lr")
+        momentum = params.get("momentum", 0.0)
 
-            # Final score (range 0 to 1)
-            score = (w_acc * val_acc) + (w_prec * val_prec) + (self.loss_w * n_loss)
-
-            return score
-
-    def _build_model(self, shape, activation, dropout, l1_lambda, l2_lambda, learning_rate,
-                     momentum, n_layers, optimizer, reg_type, units, unit_decay, patience,
-                     metrics: Union[str, list] = "mini"):
-        """support function to build the model from trials"""
-        global trial_opt
         # build model
-        model = Sequential()
-        model.add(Input(shape=shape))
-        # add layers
-        for x in range(n_layers):
-            # decay the number of units for each layer
+        model = keras.Sequential()
+        model.add(keras.layers.Input(shape=shape))
+
+        for layer_idx in range(n_layers):
             if unit_decay != 0.0:
-                layer_units = max(2, int(units * (unit_decay ** x)))
+                layer_units = max(2, int(units * (unit_decay ** layer_idx)))
             else:
                 layer_units = units
 
-            if reg_type == "l1":
-                model.add(Dense(units=layer_units, activation=activation, kernel_regularizer=L1(l1_lambda)))
-            elif reg_type == "l2":
-                model.add(Dense(units=layer_units, activation=activation, kernel_regularizer=L2(l2_lambda)))
-            else:  # L1L2
-                model.add(
-                    Dense(units=layer_units, activation=activation, kernel_regularizer=L1L2(l1_lambda, l2_lambda)))
+            regularizer = _build_regularizer(reg_type, l1_lambda, l2_lambda)
+            model.add(
+                keras.layers.Dense(
+                    units=layer_units,
+                    activation=activation,
+                    kernel_regularizer=regularizer,
+                )
+            )
+            model.add(keras.layers.Dropout(rate=dropout))
 
-            # dropout layer
-            model.add(Dropout(rate=dropout))
-
-        # output layer, loss and metric options depend on the task
+        # output layer, loss, and metrics depend on the task
         if self.task == "regression":
-            model.add(Dense(1))  # linear output
+            model.add(keras.layers.Dense(1))
             loss = "mse"
-            metric_options = {
+            metric_options: dict[str, list[Any]] = {
                 "mini": ["mae"],
-                "all": ["mae", RootMeanSquaredError(name="rmse")],
+                "all": ["mae", keras.metrics.RootMeanSquaredError(name="rmse")],
             }
         else:
-            model.add(Dense(1, activation="sigmoid"))
+            model.add(keras.layers.Dense(1, activation="sigmoid"))
             loss = "binary_crossentropy"
             metric_options = {
-                "mini": ["accuracy", Precision(name="precision")],
-                "all": ["accuracy", Precision(name="precision"), Recall(name="recall")],
+                "mini": ["accuracy", keras.metrics.Precision(name="precision")],
+                "all": [
+                    "accuracy",
+                    keras.metrics.Precision(name="precision"),
+                    keras.metrics.Recall(name="recall"),
+                ],
             }
 
-        # select optimizer for trial
-        optimizer = optimizer.lower()  # try to normalize optimizer cases
-        if optimizer == "adam":
-            trial_opt = Adam(learning_rate=learning_rate)
-        elif optimizer == "sgd":
-            trial_opt = SGD(learning_rate=learning_rate, momentum=momentum)
-        elif optimizer == "rmsprop":
-            trial_opt = RMSprop(learning_rate=learning_rate)
-        elif optimizer == "adagrad":
-            trial_opt = Adagrad(learning_rate=learning_rate)
-        elif optimizer == "nadam":
-            trial_opt = Nadam(learning_rate=learning_rate)
-        elif optimizer == "adadelta":
-            trial_opt = Adadelta(learning_rate=learning_rate)
-        elif optimizer == "ftrl":
-            trial_opt = Ftrl(learning_rate=learning_rate)
-        else:
-            raise ValueError(f"Unsupported optimizer: {optimizer}")
+        trial_opt = _build_optimizer(optimizer_name, learning_rate, momentum)
 
-        # set fallback
-        model.to(DEFAULT_DEVICE)
-
-        # defaults to "mini"
         if isinstance(metrics, str):
-            compile_metrics = metric_options.get(metrics, None)
+            compile_metrics = metric_options.get(metrics)
             if compile_metrics is None:
                 raise ValueError('Only "mini" or "all" are valid metrics.')
         elif isinstance(metrics, list):
             compile_metrics = metrics
         else:
-            raise ValueError("Model Metrics must be a list of Keras metrics or a string such as 'mini' or 'all'!")
+            raise ValueError(
+                "Model Metrics must be a list of Keras metrics or a string such as 'mini' or 'all'!"
+            )
 
         # compile model
-        model.compile(optimizer=trial_opt, loss=loss,
-                      metrics=compile_metrics)
+        model.compile(optimizer=trial_opt, loss=loss, metrics=compile_metrics)
 
         # early stopping
-        callback = EarlyStopping(monitor="val_loss", patience=patience, verbose=1, mode="auto")
+        callback = keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=patience,
+            verbose=1,
+            mode="auto",
+        )
 
         return model, callback
 
